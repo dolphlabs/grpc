@@ -1,8 +1,9 @@
 # grpc
 
-`grpc` is a standalone unary gRPC package for slang. It provides bounded
+`grpc` is a standalone unary and streaming gRPC package for slang. It provides bounded
 Protocol Buffers wire codecs, gRPC message and metadata handling, a standalone
-`protoc-gen-slang` generator written in slang, and unary calls over slang's protocol-neutral
+`protoc-gen-slang` generator written in slang, and unary, server-streaming,
+client-streaming, and bidirectional-streaming calls over slang's protocol-neutral
 HTTP/2 client. Generated messages are ordinary slang structs; runtime
 encoding uses direct field-number switches and has no reflection or dynamic
 message tree.
@@ -108,9 +109,50 @@ guard let call = r else let e = err_of(r) { return; }
 http2.client_close(client);
 ```
 
-`tests/interop/client.sl` runs ten such calls at once against Go's
-`net/http` HTTP/2 server over TLS. A trailers-only response (an error
-status with no message, in one header block) is read the same way.
+`tests/interop/client.sl` runs ten concurrent unary calls plus server-streaming,
+client-streaming, bidirectional-streaming, `grpc-timeout` deadline propagation,
+and `RST_STREAM` cancellation against Go's `net/http` HTTP/2 server over TLS.
+A trailers-only response (an error status with no message, in one header block)
+is read the same way.
+
+## Streaming RPCs (server, client, and bidirectional)
+
+Over an `http2.Client`, open a server-streaming call with `grpc_server_stream`
+or a client-/bidirectional-streaming call with `grpc_open_stream`:
+
+```slang
+// Server-streaming: send one request, read until ok(none), then check trailers.
+let ssr = grpc.grpc_server_stream(
+    client, "https", "api.example:443", "/sample.UserService/List",
+    [], request_bytes, grpc.grpc_default_limits(), 5000000000);
+guard let ss = ssr else { return; }
+while true {
+    let rr = grpc.grpc_stream_recv(ss);
+    guard let msg_opt = rr else { break; }
+    guard let msg = msg_opt else { break; }
+    // decode grpc.grpc_message_bytes(msg)
+}
+let final_status = grpc.grpc_stream_status(ss);
+
+// Client-streaming or bidi: send with grpc_stream_send, finish with
+// grpc_stream_close_send (or grpc_stream_close_and_recv), cancel with
+// grpc_stream_cancel (sends HTTP/2 RST_STREAM(CANCEL)).
+let bsr = grpc.grpc_open_stream(
+    client, "https", "api.example:443", "/sample.UserService/Chat",
+    [], grpc.grpc_default_limits(), 5000000000);
+guard let bs = bsr else { return; }
+let _ = grpc.grpc_stream_send(bs, request_bytes);
+let _ = grpc.grpc_stream_recv(bs);
+grpc.grpc_stream_close_send(bs);
+```
+
+On the server side, validate streaming request headers and extract the
+`grpc-timeout` deadline with `grpc_parse_stream_headers`, decode incremental
+HTTP/2 `DATA` chunks with `GrpcFrameDecoder` (`grpc_frame_decoder`,
+`grpc_decoder_feed`, `grpc_decoder_next`), and emit headers, framed messages,
+trailers (or trailers-only responses), and `RST_STREAM` via `GrpcServerStream`
+(`grpc_server_stream_new`, `grpc_server_send_headers`, `grpc_server_send`,
+`grpc_server_finish`, `grpc_server_reset`, `grpc_server_deadline_exceeded`).
 
 ## Server helpers
 

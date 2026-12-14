@@ -2,6 +2,7 @@ import "grpc";
 import "http2";
 import "net";
 import "proc";
+import "time";
 
 fn require(ok: bool, message: str) {
     if !ok { panic("gRPC Go interop failed: " + message); }
@@ -79,5 +80,122 @@ for i in 0..10 {
     let got = chan_recv(results) ?? "closed";
     require(got == "", "concurrent call: " + got);
 }
-http2.client_close(client);
 println("Go TLS HTTP/2 multiplexed gRPC interop passed");
+
+// 1. Server-streaming: 1 request -> 3 streamed protobuf messages + trailers.
+let list_req = new_User();
+list_req.id = 100;
+list_req.name = "Ada";
+let list_enc_r = encode_User(list_req, codec_limits);
+guard let list_enc = list_enc_r else let e = err_of(list_enc_r) { panic(e); }
+let ssr = grpc.grpc_server_stream(
+    client, "https", "localhost:18443", "/sample.UserService/List",
+    [], list_enc, grpc.grpc_default_limits(), 2000000000);
+guard let ss = ssr else let e = err_of(ssr) { panic(e); }
+let list_count = 0;
+while true {
+    let rr = grpc.grpc_stream_recv(ss);
+    guard let msg_opt = rr else let e = err_of(rr) { panic("server-stream recv: " + e); }
+    guard let msg = msg_opt else { break; }
+    let dr = decode_User(grpc.grpc_message_bytes(msg), codec_limits);
+    guard let u = dr else let e = err_of(dr) { panic(e); }
+    list_count = list_count + 1;
+    require(u.id == 100 + list_count, "server-stream user id");
+    require(u.name == "Ada-" + to_str(list_count), "server-stream user name");
+}
+require(list_count == 3, "server-stream received 3 messages");
+guard let ss_st = grpc.grpc_stream_status(ss) else { panic("missing server-stream status"); }
+require(ss_st.code == grpc.GRPC_STATUS_OK && ss_st.message == "list ok", "server-stream trailer status");
+println("Go TLS HTTP/2 server-streaming gRPC interop passed");
+
+// 2. Client-streaming: 3 streamed requests -> close_and_recv -> 1 summary response.
+let csr = grpc.grpc_open_stream(
+    client, "https", "localhost:18443", "/sample.UserService/Upload",
+    [], grpc.grpc_default_limits(), 2000000000);
+guard let cs = csr else let e = err_of(csr) { panic(e); }
+for i in 1..4 {
+    let u = new_User();
+    u.id = i * 10;
+    u.name = "item-" + to_str(i);
+    let er = encode_User(u, codec_limits);
+    guard let eb = er else let e = err_of(er) { panic(e); }
+    let sr = grpc.grpc_stream_send(cs, eb);
+    guard let _ok = sr else let e = err_of(sr) { panic("client-stream send: " + e); }
+}
+let upload_r = grpc.grpc_stream_close_and_recv(cs);
+guard let upload_resp = upload_r else let e = err_of(upload_r) { panic("client-stream recv: " + e); }
+require(upload_resp.status.code == grpc.GRPC_STATUS_OK && upload_resp.status.message == "upload ok",
+        "client-stream status");
+guard let upload_msg = upload_resp.message else { panic("client-stream missing response message"); }
+let upload_dec = decode_User(grpc.grpc_message_bytes(upload_msg), codec_limits);
+guard let upload_u = upload_dec else let e = err_of(upload_dec) { panic(e); }
+require(upload_u.id == 60 && upload_u.name == "uploaded-3", "client-stream summary");
+println("Go TLS HTTP/2 client-streaming gRPC interop passed");
+
+// 3. Bidirectional-streaming: interleaved send + recv before close_send.
+let bsr = grpc.grpc_open_stream(
+    client, "https", "localhost:18443", "/sample.UserService/Chat",
+    [], grpc.grpc_default_limits(), 2000000000);
+guard let bs = bsr else let e = err_of(bsr) { panic(e); }
+for i in 1..4 {
+    let u = new_User();
+    u.id = 200 + i;
+    u.name = "ping-" + to_str(i);
+    let er = encode_User(u, codec_limits);
+    guard let eb = er else let e = err_of(er) { panic(e); }
+    let sr = grpc.grpc_stream_send(bs, eb);
+    guard let _ok = sr else let e = err_of(sr) { panic("bidi send: " + e); }
+    let rr = grpc.grpc_stream_recv(bs);
+    guard let msg_opt = rr else let e = err_of(rr) { panic("bidi recv: " + e); }
+    guard let msg = msg_opt else { panic("bidi unexpected EOF"); }
+    let dr = decode_User(grpc.grpc_message_bytes(msg), codec_limits);
+    guard let echo_u = dr else let e = err_of(dr) { panic(e); }
+    require(echo_u.id == 200 + i && echo_u.name == "ping-" + to_str(i), "bidi echo round trip");
+}
+grpc.grpc_stream_close_send(bs);
+let bidi_eof = grpc.grpc_stream_recv(bs);
+guard let bidi_opt = bidi_eof else let e = err_of(bidi_eof) { panic("bidi eof: " + e); }
+if let _extra = bidi_opt { panic("bidi expected EOF"); }
+guard let bs_st = grpc.grpc_stream_status(bs) else { panic("missing bidi status"); }
+require(bs_st.code == grpc.GRPC_STATUS_OK && bs_st.message == "chat ok", "bidi trailer status");
+println("Go TLS HTTP/2 bidi-streaming gRPC interop passed");
+
+// 4. grpc-timeout deadline propagation -> DEADLINE_EXCEEDED.
+let slow_r = grpc.grpc_server_stream(
+    client, "https", "localhost:18443", "/sample.UserService/Slow",
+    [], encoded, grpc.grpc_default_limits(), 50000000);
+guard let slow_s = slow_r else let e = err_of(slow_r) { panic(e); }
+let slow_recv = grpc.grpc_stream_recv(slow_s);
+if let _ok = slow_recv { panic("slow stream should time out"); }
+guard let slow_st = grpc.grpc_stream_status(slow_s) else { panic("missing deadline status"); }
+require(slow_st.code == grpc.GRPC_STATUS_DEADLINE_EXCEEDED, "deadline exceeded status code");
+println("Go TLS HTTP/2 gRPC deadline interop passed");
+
+// 5. RST_STREAM cancellation: read 2 messages, cancel, verify Go observed cancel.
+let inf_r = grpc.grpc_server_stream(
+    client, "https", "localhost:18443", "/sample.UserService/Infinite",
+    [], encoded, grpc.grpc_default_limits(), 2000000000);
+guard let inf_s = inf_r else let e = err_of(inf_r) { panic(e); }
+for i in 1..3 {
+    let rr = grpc.grpc_stream_recv(inf_s);
+    guard let msg_opt = rr else let e = err_of(rr) { panic("infinite recv: " + e); }
+    guard let msg = msg_opt else { panic("infinite unexpected EOF"); }
+    let dr = decode_User(grpc.grpc_message_bytes(msg), codec_limits);
+    guard let u = dr else let e = err_of(dr) { panic(e); }
+    require(u.id == i, "infinite stream tick id");
+}
+grpc.grpc_stream_cancel(inf_s);
+guard let inf_st = grpc.grpc_stream_status(inf_s) else { panic("missing cancel status"); }
+require(inf_st.code == grpc.GRPC_STATUS_CANCELLED, "cancelled status code");
+time.sleep(50000000);
+let cc_r = grpc.grpc_call(
+    client, "https", "localhost:18443", "/sample.UserService/CancelCount",
+    [], encoded, grpc.grpc_default_limits(), 2000000000);
+guard let cc_resp = cc_r else let e = err_of(cc_r) { panic("cancel count call: " + e); }
+guard let cc_msg = cc_resp.message else { panic("missing cancel count message"); }
+let cc_dec = decode_User(grpc.grpc_message_bytes(cc_msg), codec_limits);
+guard let cc_u = cc_dec else let e = err_of(cc_dec) { panic(e); }
+require(cc_u.id >= 1, "server observed RST_STREAM cancellation");
+println("Go TLS HTTP/2 gRPC RST_STREAM cancel interop passed");
+
+http2.client_close(client);
